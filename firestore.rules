@@ -1,0 +1,108 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ── Funções helpers ─────────────────────────────────────────────────────
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function belongsToTenant(tenantId) {
+      return isAuthenticated() && request.auth.token.tenantId == tenantId;
+    }
+
+    function hasRole(tenantId, roles) {
+      return belongsToTenant(tenantId) && request.auth.token.role in roles;
+    }
+
+    function isAdmin(tenantId) {
+      return hasRole(tenantId, ['admin']);
+    }
+
+    function isSupervisorOrAbove(tenantId) {
+      return hasRole(tenantId, ['admin', 'supervisor']);
+    }
+
+    function isAuditorOrAbove(tenantId) {
+      return hasRole(tenantId, ['admin', 'supervisor', 'auditor']);
+    }
+
+    function isOperatorOrAbove(tenantId) {
+      return hasRole(tenantId, ['admin', 'supervisor', 'auditor', 'operator']);
+    }
+
+    function isSelf(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    // ── Tenants ────────────────────────────────────────────────────────────
+    match /tenants/{tenantId} {
+      // Leitura: qualquer usuário do tenant
+      allow read: if belongsToTenant(tenantId);
+      // Escrita: apenas via Admin SDK (servidor)
+      allow write: if false;
+
+      // ── Users ──────────────────────────────────────────────────────────
+      match /users/{userId} {
+        // Admin/Supervisor vê todos; usuário vê a si mesmo
+        allow read: if isSupervisorOrAbove(tenantId) || isSelf(userId);
+        // Escrita apenas via servidor (sem campo passwordHash exposto)
+        allow write: if false;
+      }
+
+      // ── Warehouses ─────────────────────────────────────────────────────
+      match /warehouses/{warehouseId} {
+        allow read:  if isOperatorOrAbove(tenantId);
+        allow write: if isAdmin(tenantId);
+      }
+
+      // ── Sessions ───────────────────────────────────────────────────────
+      match /sessions/{sessionId} {
+        allow read:   if isOperatorOrAbove(tenantId);
+        // Criação e fechamento apenas via servidor (garante audit log)
+        allow create: if false;
+        allow update: if false;
+        allow delete: if false;
+
+        // ── Positions ────────────────────────────────────────────────────
+        match /positions/{positionId} {
+          allow read:   if isOperatorOrAbove(tenantId);
+          allow write:  if false; // apenas via API
+        }
+
+        // ── Results ──────────────────────────────────────────────────────
+        match /results/{resultId} {
+          // Qualquer operador lê resultados da sessão
+          allow read:   if isOperatorOrAbove(tenantId);
+          // Criação via cliente (operador em campo — permite offline)
+          allow create: if isOperatorOrAbove(tenantId)
+                        && request.resource.data.operatorId == request.auth.uid;
+          // Correção apenas por supervisor ou admin (via servidor preferencial)
+          allow update: if isSupervisorOrAbove(tenantId);
+          // Deleção proibida no cliente — apenas servidor com audit log
+          allow delete: if false;
+        }
+
+        // ── Audit Log — IMUTÁVEL ─────────────────────────────────────────
+        match /audit_log/{logId} {
+          allow read:   if isAuditorOrAbove(tenantId);
+          allow create: if false; // apenas Admin SDK
+          allow update: if false;
+          allow delete: if false;
+        }
+      }
+
+      // ── Config ─────────────────────────────────────────────────────────
+      match /config/{docId} {
+        allow read:  if isOperatorOrAbove(tenantId);
+        allow write: if isSupervisorOrAbove(tenantId);
+      }
+    }
+
+    // ── Coleção legada (bloqueada após migração) ───────────────────────────
+    // Descomente após rodar migrate-passwords.ts e validar
+    // match /users/{userId} {
+    //   allow read, write: if false;
+    // }
+  }
+}
